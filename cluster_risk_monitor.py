@@ -34,10 +34,13 @@ Usage:
 import argparse
 import datetime
 import json
+import os
 import subprocess
 import sys
 
 import numpy as np
+
+STATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cluster_risk_state.json")
 
 DEFAULT_TICKERS = {
     "GOLD": "GC=F",
@@ -161,9 +164,39 @@ def main():
                      help="Trailing window in trading days for vol/correlation (default 20)")
     ap.add_argument("--corr-threshold", type=float, default=0.6,
                      help="Avg pairwise correlation above which legs are treated as one bet (default 0.6)")
+    ap.add_argument("--alert-only", action="store_true",
+                     help="Silent unless avg correlation crosses the threshold since the last run "
+                          "(crossing in either direction) — for unattended/cron use.")
     args = ap.parse_args()
 
     report = run(args.risk_budget_usd, args.window, args.corr_threshold)
+
+    try:
+        with open(STATE_PATH) as f:
+            prev = json.load(f)
+        prev_clustered = prev.get("clustered_as_one_bet")
+        prev_corr = prev.get("avg_pairwise_correlation")
+    except Exception:
+        prev_clustered, prev_corr = None, None
+
+    with open(STATE_PATH, "w") as f:
+        json.dump({"as_of": report["as_of"], "avg_pairwise_correlation": report["avg_pairwise_correlation"],
+                   "clustered_as_one_bet": report["clustered_as_one_bet"],
+                   "last_run_utc": datetime.datetime.now(datetime.timezone.utc).isoformat()}, f, indent=2)
+
+    crossed = prev_clustered is not None and prev_clustered != report["clustered_as_one_bet"]
+
+    if args.alert_only:
+        if crossed:
+            direction = "ENTERED" if report["clustered_as_one_bet"] else "EXITED"
+            cap_note = ("now be capped to one leg's risk budget" if report["clustered_as_one_bet"]
+                        else "no longer need capping")
+            print(f"ALERT: correlation cluster {direction} the one-bet regime — "
+                  f"avg pairwise corr {prev_corr} -> {report['avg_pairwise_correlation']} "
+                  f"(threshold {args.corr_threshold}, window {args.window}d). "
+                  f"Aggregate exposure across legs should {cap_note}.")
+        return 0
+
     print(json.dumps(report, indent=2))
 
     if report["clustered_as_one_bet"]:
@@ -173,6 +206,10 @@ def main():
             f"Aggregate exposure capped accordingly, not summed as if independent. ***",
             file=sys.stderr,
         )
+    if crossed:
+        print(f"\nSTATE CHANGE since last run: clustered_as_one_bet {prev_clustered} -> "
+              f"{report['clustered_as_one_bet']} (corr {prev_corr} -> {report['avg_pairwise_correlation']})",
+              file=sys.stderr)
 
 
 if __name__ == "__main__":
